@@ -1,0 +1,667 @@
+#!/usr/bin/env bash
+# Shared helpers for start.sh, start-switchless.sh, stop.sh, status.sh, and scripts/prepare-weights.sh.
+
+ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ENGINE_DIR="$ROOT_DIR/ds41f-4xgx10-switchless"
+SERVICE_SH="$ENGINE_DIR/engine/server/service.sh"
+
+log()  { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
+warn() { printf '[%s] [WARN %s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; }
+fail() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; exit 1; }
+
+# Load scripts/local.sh first (if present) without clobbering already-exported env vars,
+# then fill in defaults from scripts/config.sh.
+load_config() {
+  local saved_vars=(
+    WORKER WORKER2 WORKER3 FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
+    DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
+    PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
+    TABLE_SESSIONS TABLE_TOKENS VISION VISION_BACKEND DSGB10_VISION_RING DSGB10_VISION_DATA DSGB10_VISION_SP4 DSGB10_VISION_OVERLAP VISION_NATIVE_MANIFEST VISION_PORT VISION_MAX_IMAGES VISION_MAX_ROWS VISION_MAX_ROWS_IN_FLIGHT VISION_PYTHON
+    VISION_CACHE_MB VISION_HOST VISION_BIND VISION_REMOTE_DIR VISION_REMOTE_PYTHON
+    MEMORY_GUARD MEMORY_GUARD_WARN_MIB MEMORY_GUARD_PROTECT_MIB MEMORY_GUARD_DRAIN_MIB MEMORY_GUARD_CRITICAL_MIB
+    MEMORY_GUARD_HYSTERESIS_MIB MEMORY_GUARD_RECOVER_S
+    OEA NON_BOS_GUARD END_EARLY LOW_POWER_WAITS COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
+    DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
+  )
+  local -A exported=()
+  local v
+  for v in "${saved_vars[@]}"; do
+    if [[ "${!v+x}" == x ]]; then
+      exported[$v]="${!v}"
+    fi
+  done
+
+  if [[ -f "$ROOT_DIR/scripts/local.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$ROOT_DIR/scripts/local.sh"
+  fi
+  for v in "${!exported[@]}"; do
+    printf -v "$v" '%s' "${exported[$v]}"
+  done
+
+  # shellcheck source=scripts/config.sh
+  source "$ROOT_DIR/scripts/config.sh"
+}
+
+workers() {
+  printf '%s\n' "$WORKER" "$WORKER2" "$WORKER3"
+}
+
+all_ranks_ssh() {
+  # Prints "0 local", "1 $WORKER", "2 $WORKER2", "3 $WORKER3"
+  printf '0 local\n1 %s\n2 %s\n3 %s\n' "$WORKER" "$WORKER2" "$WORKER3"
+}
+
+run_on_rank() {
+  local r="$1" host="$2"
+  shift 2
+  if [[ "$r" == 0 ]]; then
+    bash -c "$*" </dev/null
+  else
+    ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$host" "$*"
+  fi
+}
+
+acquire_lifecycle_lock() {
+  if [[ "${DSGB10_LOCK_HELD:-0}" == 1 ]]; then
+    return 0
+  fi
+  mkdir -p "$HOME/dsgb10"
+  exec 9>"$HOME/dsgb10/lifecycle.lock"
+  flock -n 9 || fail E_LOCK "Another start/stop/prepare operation is already in progress ($HOME/dsgb10/lifecycle.lock)."
+  export DSGB10_LOCK_HELD=1
+}
+
+check_fleet_consistency() {
+  [[ -f "$FLEET_FILE" ]] \
+    || fail E_CONFIG "Fleet file not found: $FLEET_FILE (copy ds41f-4xgx10-switchless/fleet/homelab.conf or set FLEET_FILE in scripts/local.sh)."
+  local w_arr=("$WORKER" "$WORKER2" "$WORKER3")
+  local r expected got
+  for r in 1 2 3; do
+    expected="${w_arr[$((r - 1))]}"
+    got=$(awk -F= -v k="RANK${r}_SSH" '$1==k {print $2; exit}' "$FLEET_FILE")
+    [[ -n "$got" ]] || fail E_CONFIG "$FLEET_FILE is missing RANK${r}_SSH."
+    [[ "$got" == "$expected" ]] \
+      || fail E_CONFIG "Fleet mismatch: $FLEET_FILE has RANK${r}_SSH=$got but WORKER config has $expected."
+  done
+  for r in 0 1 2 3; do
+    got=$(awk -F= -v k="RANK${r}_WEIGHTS" '$1==k {print $2; exit}' "$FLEET_FILE")
+    [[ -n "$got" ]] || fail E_CONFIG "$FLEET_FILE is missing RANK${r}_WEIGHTS."
+  done
+}
+
+resolve_fleet_file() {
+  local need_rewrite=0 r got
+  for r in 0 1 2 3; do
+    got=$(awk -F= -v k="RANK${r}_WEIGHTS" '$1==k {print $2; exit}' "$FLEET_FILE")
+    if [[ "$got" != *"/$WEIGHTS_SUBDIR/"* ]]; then
+      need_rewrite=1
+      break
+    fi
+  done
+  if [[ "$need_rewrite" == 0 ]]; then
+    printf '%s\n' "$FLEET_FILE"
+    return
+  fi
+  local out="$HOME/dsgb10/service/fleet.${WEIGHTS_SUBDIR}.conf"
+  if [[ "$DRY_RUN" != 1 ]]; then
+    mkdir -p "$(dirname "$out")"
+    awk -F= -v sub_dir="$WEIGHTS_SUBDIR" '
+      /^RANK[0-3]_WEIGHTS=/ {
+        r = substr($1, 5, 1)
+        printf "RANK%s_WEIGHTS=~/dsgb10/weights/%s/rank%s.dsw\n", r, sub_dir, r
+        next
+      }
+      /^RANK[0-3]_HASHMAP=/ {
+        r = substr($1, 5, 1)
+        printf "RANK%s_HASHMAP=~/dsgb10/engram/%s/engram_hashmap.bin\n", r, sub_dir
+        next
+      }
+      /^RANK[0-3]_ENGRAM=/ {
+        r = substr($1, 5, 1)
+        printf "RANK%s_ENGRAM=~/dsgb10/engram/%s\n", r, sub_dir
+        next
+      }
+      { print }
+    ' "$FLEET_FILE" > "${out}.tmp"
+    mv -f "${out}.tmp" "$out"
+  fi
+  printf '%s\n' "$out"
+}
+
+is_private_ipv4() {
+  local ip="$1"
+  [[ "$ip" == 10.* || "$ip" == 192.168.* ]] && return 0
+  # RFC1918 172.16.0.0/12 (excluding docker0 172.17.0.1)
+  if [[ "$ip" =~ ^172\.([0-9]+)\. ]]; then
+    local o="${BASH_REMATCH[1]}"
+    (( o >= 16 && o <= 31 && o != 17 )) && return 0
+  fi
+  # CGNAT / Tailscale 100.64.0.0/10
+  if [[ "$ip" =~ ^100\.([0-9]+)\. ]]; then
+    local o="${BASH_REMATCH[1]}"
+    (( o >= 64 && o <= 127 )) && return 0
+  fi
+  return 1
+}
+
+detect_listen_addrs() {
+  if [[ "$LISTEN_ADDRS" != auto ]]; then
+    printf '%s\n' "$LISTEN_ADDRS"
+    return
+  fi
+  local addrs=(127.0.0.1)
+  local ip
+  while read -r ip; do
+    [[ -n "$ip" ]] || continue
+    is_private_ipv4 "$ip" || continue
+    addrs+=("$ip")
+  done < <(ip -4 -o addr show scope global | awk '{split($4,a,"/"); print a[1]}' | awk '!seen[$0]++')
+  printf '%s\n' "${addrs[*]}"
+}
+
+primary_lan_addr() {
+  local a
+  for a in $(detect_listen_addrs); do
+    [[ "$a" == 127.0.0.1 ]] && continue
+    printf '%s\n' "$a"
+    return
+  done
+  printf '127.0.0.1\n'
+}
+
+ensure_built() {
+  local eng_bin="$ENGINE_DIR/engine/build/server/dsgb10_rank"
+  local front_bin="$ENGINE_DIR/frontend/target/release/dsfront"
+  local need_eng=0 need_front=0 native_build=OFF
+  if native_vision; then
+    native_build=ON
+    grep -qx 'DSGB10_NATIVE_VISION:BOOL=ON' "$ENGINE_DIR/engine/build/CMakeCache.txt" 2>/dev/null || need_eng=1
+  fi
+  if [[ "$REBUILD" == 1 || ! -x "$eng_bin" ]]; then
+    need_eng=1
+  elif [[ -n "$(find "$ENGINE_DIR/engine" -maxdepth 3 -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.h' -o -name 'CMakeLists.txt' \) -newer "$eng_bin" -print -quit 2>/dev/null)" ]]; then
+    need_eng=1
+  fi
+  if [[ "$REBUILD" == 1 || ! -x "$front_bin" ]]; then
+    need_front=1
+  elif [[ -n "$(find "$ENGINE_DIR/frontend/src" "$ENGINE_DIR/frontend/Cargo.toml" -type f -newer "$front_bin" -print -quit 2>/dev/null)" ]]; then
+    need_front=1
+  fi
+  if [[ "$need_eng" == 1 ]]; then
+    log "Building C++/CUDA engine (sm_121a)..."
+    (cd "$ENGINE_DIR" && cmake -S engine -B engine/build -DDSGB10_NATIVE_VISION="$native_build" && cmake --build engine/build -j4)
+  fi
+  if [[ "$need_front" == 1 ]]; then
+    log "Building Rust frontend (dsfront)..."
+    (cd "$ENGINE_DIR/frontend" && cargo build --release -j4)
+  fi
+}
+
+ensure_cfmlp() {
+  local src="$ENGINE_DIR/tools/stack4/cfmlp_cml.bin"
+  [[ -f "$src" ]] || fail E_CONFIG "Missing confidence-gate weights: $src"
+  local want_sha
+  want_sha=$(sha256sum "$src" | awk '{print $1}')
+  local r host
+  while read -r r host; do
+    if [[ "$r" == 0 ]]; then
+      local local_dst="${CF_MLP_FILE/#\~/$HOME}"
+      local got_sha=""
+      [[ -f "$local_dst" ]] && got_sha=$(sha256sum "$local_dst" | awk '{print $1}')
+      if [[ "$got_sha" != "$want_sha" ]]; then
+        cp -f "$src" "${local_dst}.tmp" && mv -f "${local_dst}.tmp" "$local_dst"
+      fi
+    else
+      local got_sha
+      got_sha=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "sha256sum $CF_MLP_FILE 2>/dev/null | awk '{print \$1}'" || true)
+      if [[ "$got_sha" != "$want_sha" ]]; then
+        scp -q -o BatchMode=yes "$src" "$host:${CF_MLP_FILE}.tmp"
+        ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "mv -f ${CF_MLP_FILE}.tmp $CF_MLP_FILE"
+      fi
+    fi
+  done < <(all_ranks_ssh)
+}
+
+# Returns 0 if rank r has a valid revision-bound manifest and matching file sizes.
+rank_manifest_ok() {
+  local r="$1" host="$2"
+  run_on_rank "$r" "$host" "
+    mf=~/dsgb10/weights/$WEIGHTS_SUBDIR/rank${r}.manifest
+    test -f \"\$mf\" || exit 1
+    . \"\$mf\"
+    test \"\$REPO\" = '$HF_REPO' &&
+    test \"\$REVISION\" = '$HF_REVISION' &&
+    test \"\$(stat -c %s ~/dsgb10/weights/$WEIGHTS_SUBDIR/rank${r}.dsw 2>/dev/null)\" = \"\$DSW_BYTES\" &&
+    test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram-l1-r${r}of4.bin 2>/dev/null)\" = \"\$E1_BYTES\" &&
+    test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram-l14-r${r}of4.bin 2>/dev/null)\" = \"\$E14_BYTES\" &&
+    test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram_hashmap.bin 2>/dev/null)\" = \"\$HM_BYTES\"
+  " 2>/dev/null
+}
+
+# Returns 0 if all 4 ranks have valid manifests matching HF_REPO + HF_REVISION and tokenizer exists.
+weights_ready() {
+  [[ -f "$CHECKPOINT_DIR/tokenizer.json" ]] || return 1
+  local r host
+  while read -r r host; do
+    rank_manifest_ok "$r" "$host" || return 1
+  done < <(all_ranks_ssh)
+  return 0
+}
+
+ensure_weights() {
+  if [[ "$FORCE_PREPARE" != 1 ]] && weights_ready; then
+    return 0
+  fi
+  if [[ "$AUTO_DOWNLOAD" != 1 ]]; then
+    fail E_WEIGHTS "Missing DeepSeek-V4.1-Flash-1214 weights or converted rank files (AUTO_DOWNLOAD=0). Run ./scripts/prepare-weights.sh first."
+  fi
+  if pgrep -x dsgb10_rank >/dev/null 2>&1; then
+    fail E_BUSY "Refusing to run GPU weight conversion while dsgb10_rank is live. Run ./stop.sh first."
+  fi
+  log "Weights or rank files missing on one or more Sparks — running automatic download, conversion, and distribution for $HF_REPO @ $HF_REVISION..."
+  DERISKED="$DERISKED" \
+    HF_REPO="$HF_REPO" \
+    HF_REVISION="$HF_REVISION" \
+    CHECKPOINT_DIR="$CHECKPOINT_DIR" \
+    WEIGHTS_SUBDIR="$WEIGHTS_SUBDIR" \
+    "$ROOT_DIR/scripts/prepare-weights.sh"
+}
+
+detect_vision_python() {
+  if [[ "$VISION_PYTHON" != auto ]]; then
+    [[ -x "$VISION_PYTHON" ]] || fail E_DEPS "VISION_PYTHON=$VISION_PYTHON is not executable."
+    printf '%s\n' "$VISION_PYTHON"
+    return
+  fi
+  if [[ "${1:-}" == video ]]; then
+    local candidate
+    for candidate in "$(command -v python3 || true)" "$HOME"/venvs/*/bin/python /usr/bin/python3 "$HOME"/exlr8-venv/bin/python "$HOME"/ablit-venv/bin/python; do
+      [[ -x "$candidate" ]] || continue
+      if "$candidate" -I -B -c "import av, PIL" >/dev/null 2>&1; then
+        printf '%s\n' "$candidate"
+        return
+      fi
+    done
+    warn E_DEPS "Native video needs PyAV and Pillow. Set VISION_PYTHON for video support. Still images remain available."
+    printf '%s\n' python3
+    return
+  fi
+  local py fallback=""
+  for py in "$HOME"/venvs/*/bin/python /usr/bin/python3 "$HOME"/exlr8-venv/bin/python "$HOME"/ablit-venv/bin/python; do
+    [[ -x "$py" ]] || continue
+    if "$py" -c "import av, torch, PIL, safetensors; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+      printf '%s\n' "$py"
+      return
+    fi
+    if [[ -z "$fallback" ]] && "$py" -c "import torch, PIL, safetensors; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+      fallback="$py"
+    fi
+  done
+  if [[ -n "$fallback" ]]; then
+    log "WARNING: $fallback has no PyAV ('av'); images will work but video requires 'pip install av'." >&2
+    printf '%s\n' "$fallback"
+    return
+  fi
+  fail E_DEPS "VISION=1 requires a Python with CUDA PyTorch, Pillow, safetensors, and PyAV (set VISION_PYTHON=/path/to/python or VISION=0)."
+}
+
+# The address dsfront reaches the vision side-encoder at: loopback on rank 0, or VISION_BIND on VISION_HOST.
+native_vision() {
+  [[ "$VISION" == 1 && ( "$VISION_BACKEND" == native || "$VISION_BACKEND" == native-paged ) ]]
+}
+
+validate_vision_backend() {
+  [[ "$DSGB10_VISION_RING" =~ ^[012]$ ]] ||
+    fail E_VISION "DSGB10_VISION_RING must be 0 (host), 1 (GPU), or 2 (GPU with verification)."
+  [[ "$ENGINE_EXTRA_ARGS" != *DSGB10_VISION_RING=* ]] ||
+    fail E_VISION "Set DSGB10_VISION_RING directly, outside ENGINE_EXTRA_ARGS."
+  [[ "$DSGB10_VISION_DATA" =~ ^[01]$ && "$ENGINE_EXTRA_ARGS" != *DSGB10_VISION_DATA=* ]] ||
+    fail E_VISION "Set DSGB10_VISION_DATA directly to 0 or 1."
+  [[ "$DSGB10_VISION_OVERLAP" =~ ^[012]$ && "$ENGINE_EXTRA_ARGS" != *DSGB10_VISION_OVERLAP=* ]] ||
+    fail E_VISION "Set DSGB10_VISION_OVERLAP directly to 0, 1 or 2."
+  [[ "$DSGB10_VISION_OVERLAP" == 0 || "$DSGB10_VISION_DATA" == 1 ]] ||
+    fail E_VISION "Vision overlap requires DSGB10_VISION_DATA=1."
+  [[ "$DSGB10_VISION_SP4" =~ ^[012]$ && "$ENGINE_EXTRA_ARGS" != *DSGB10_VISION_SP4=* ]] ||
+    fail E_VISION "Set DSGB10_VISION_SP4 directly to 0, 1 or 2."
+  [[ "$DSGB10_VISION_SP4" == 0 || "$DSGB10_VISION_DATA" == 1 ]] ||
+    fail E_VISION "Hybrid SP4 requires DSGB10_VISION_DATA=1."
+  [[ "$DSGB10_VISION_DATA" == 0 || ( "$VISION" == 1 && "$VISION_BACKEND" == native-paged && "$DSGB10_VISION_RING" != 0 ) ]] ||
+    fail E_VISION "Distributed vision needs VISION=1, native-paged and GPU ring 1 or 2."
+  case "$VISION_BACKEND" in
+    pytorch) return 0 ;;
+    native|native-paged) ;;
+    *) fail E_VISION "VISION_BACKEND must be pytorch, native or native-paged." ;;
+  esac
+  native_vision || return 0
+  [[ -z "$VISION_HOST" ]] || fail E_VISION "Native Vision runs inside the ranks. Leave VISION_HOST empty."
+  [[ "$VISION_CACHE_MB" =~ ^[0-9]{1,9}$ ]] || fail E_VISION "VISION_CACHE_MB must be 1-9 decimal digits (0 disables caching)."
+  [[ "$VISION_MAX_IMAGES" =~ ^([1-9][0-9]?|100)$ ]] || fail E_VISION "VISION_MAX_IMAGES must be 1..100."
+  [[ "$VISION_NATIVE_MANIFEST" =~ ^/[a-zA-Z0-9_./-]+$ && -f "$VISION_NATIVE_MANIFEST" && -r "$VISION_NATIVE_MANIFEST" ]] ||
+    fail E_VISION "Set VISION_NATIVE_MANIFEST to a readable absolute manifest path without spaces."
+}
+
+vision_addr() {
+  if native_vision; then
+    printf '%s\n' "$VISION_BACKEND"
+    return 0
+  fi
+  if [[ -n "$VISION_HOST" ]]; then
+    printf '%s:%s\n' "$VISION_BIND" "$VISION_PORT"
+  else
+    printf '127.0.0.1:%s\n' "$VISION_PORT"
+  fi
+}
+
+vision_ssh() {
+  ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$VISION_HOST" "$@"
+}
+
+# VISION_HOST runs the encoder on another box. Its wire protocol has no authentication, so it listens only
+# on VISION_BIND, which must be a private IPv4 address of that host (its fabric address), never 0.0.0.0.
+check_vision_host() {
+  [[ "$VISION" == 1 && -n "$VISION_HOST" ]] || return 0
+  [[ "${VISION_HOST_CHECKED:-}" == 1 ]] && return 0
+  [[ -n "$VISION_BIND" ]] \
+    || fail E_CONFIG "VISION_HOST=$VISION_HOST needs VISION_BIND: a private IPv4 address of that host for the encoder to listen on (its fabric address)."
+  [[ "$VISION_BIND" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && is_private_ipv4 "$VISION_BIND" \
+    || fail E_CONFIG "VISION_BIND=$VISION_BIND must be a private IPv4 address (10/8, 172.16/12, 192.168/16, 100.64/10)."
+  [[ "$VISION_REMOTE_DIR" != /* && "$VISION_REMOTE_DIR" != *..* && -n "$VISION_REMOTE_DIR" && "$VISION_REMOTE_DIR" != *"'"* ]] \
+    || fail E_CONFIG "VISION_REMOTE_DIR=$VISION_REMOTE_DIR must be a path relative to the home directory on $VISION_HOST (without single quotes)."
+  if [[ -z "$VISION_REMOTE_PYTHON" ]]; then
+    [[ "$VISION_PYTHON" != auto ]] \
+      || fail E_CONFIG "VISION_HOST=$VISION_HOST needs VISION_REMOTE_PYTHON (or an explicit VISION_PYTHON path that is valid on that host)."
+    VISION_REMOTE_PYTHON="$VISION_PYTHON"
+  fi
+  [[ "$VISION_REMOTE_PYTHON" != *"'"* ]] \
+    || fail E_CONFIG "VISION_REMOTE_PYTHON must not contain single quotes."
+  vision_ssh "ip -4 -o addr show | grep -qF 'inet $VISION_BIND/'" \
+    || fail E_CONFIG "VISION_BIND=$VISION_BIND is not an address of $VISION_HOST."
+  vision_ssh "'$VISION_REMOTE_PYTHON' -c 'import torch, PIL, safetensors, av; assert torch.cuda.is_available()'" \
+    || fail E_DEPS "VISION_REMOTE_PYTHON=$VISION_REMOTE_PYTHON on $VISION_HOST lacks CUDA PyTorch, Pillow, safetensors or PyAV."
+  VISION_HOST_CHECKED=1
+}
+
+# Copy the encoder's code and a vision-only copy of the checkpoint (tools/vision/stage_vision_weights.py)
+# to VISION_HOST; the weights go only when their STAMP changed.
+stage_remote_vision() {
+  local vpy="$1"
+  local stage="$HOME/dsgb10/service/vision-stage"
+  local tools="$ENGINE_DIR/tools/vision"
+  "$vpy" "$tools/stage_vision_weights.py" --model "$CHECKPOINT_DIR" --out "$stage/model" \
+    || fail E_VISION "Could not stage the vision weights from $CHECKPOINT_DIR."
+  vision_ssh "mkdir -p '$VISION_REMOTE_DIR/code' '$VISION_REMOTE_DIR/run' '$VISION_REMOTE_DIR/logs'"
+  scp -q -o BatchMode=yes "$tools/vision_encoder.py" "$tools/jpeg_recovery.py" "$tools/video_frames.py" \
+    "$VISION_HOST:$VISION_REMOTE_DIR/code/" || fail E_VISION "Could not copy the vision encoder to $VISION_HOST."
+  local want got
+  want=$(cat "$stage/model/STAMP")
+  got=$(vision_ssh "cat '$VISION_REMOTE_DIR/model/STAMP' 2>/dev/null" || true)
+  if [[ "$got" != "$want" ]]; then
+    log "Copying the vision-only weights to $VISION_HOST:$VISION_REMOTE_DIR/model ..."
+    vision_ssh "rm -rf '$VISION_REMOTE_DIR/model.tmp'"
+    scp -q -r -o BatchMode=yes "$stage/model" "$VISION_HOST:$VISION_REMOTE_DIR/model.tmp" \
+      || fail E_VISION "Could not copy the vision weights to $VISION_HOST."
+    vision_ssh "rm -rf '$VISION_REMOTE_DIR/model' && mv '$VISION_REMOTE_DIR/model.tmp' '$VISION_REMOTE_DIR/model'"
+  fi
+}
+
+start_remote_vision_encoder() {
+  check_vision_host
+  # stage_vision_weights.py is pure stdlib Python; no PyTorch venv is required on rank 0.
+  stage_remote_vision python3
+  stop_vision_encoder || true
+  local d="$VISION_REMOTE_DIR"
+  log "Starting vision/video side-encoder on $VISION_HOST at $(vision_addr) (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
+  vision_ssh "cd ~ && setsid nohup '$VISION_REMOTE_PYTHON' '$d/code/vision_encoder.py' --model \"\$HOME/$d/model\" \
+    --host '$VISION_BIND' --port '$VISION_PORT' --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' \
+    --cache-mb '$VISION_CACHE_MB' > '$d/logs/vision.log' 2>&1 < /dev/null & echo \$! > '$d/run/vision.pid'" \
+    || fail E_VISION "Could not start the vision encoder on $VISION_HOST."
+  local i
+  for ((i = 0; i < 90; i++)); do
+    vision_ssh "kill -0 \$(cat '$d/run/vision.pid') 2>/dev/null" || {
+      vision_ssh "tail -n 20 '$d/logs/vision.log'" >&2 || true
+      fail E_VISION "Vision encoder on $VISION_HOST exited early (see $VISION_HOST:$d/logs/vision.log)."
+    }
+    if python3 -c "import socket; s=socket.create_connection(('$VISION_BIND', int('$VISION_PORT')), 1); s.close()" 2>/dev/null; then
+      log "Vision/video encoder ready on $VISION_HOST ($(vision_addr))."
+      return 0
+    fi
+    sleep 1
+  done
+  vision_ssh "tail -n 20 '$d/logs/vision.log'" >&2 || true
+  fail E_VISION "Vision encoder on $VISION_HOST did not answer at $(vision_addr) within 90 s from rank 0."
+}
+
+start_vision_encoder() {
+  if native_vision; then
+    log "Native image tower selected. Rank 0 loads the weights before sizing the session store."
+    return 0
+  fi
+  [[ "$VISION" == 1 ]] || return 0
+  if [[ -n "$VISION_HOST" ]]; then
+    start_remote_vision_encoder
+    return
+  fi
+  local vpy
+  vpy=$(detect_vision_python)
+  local vscript="$ENGINE_DIR/tools/vision/vision_encoder.py"
+  [[ -f "$vscript" ]] || fail E_CONFIG "Missing vision encoder script: $vscript"
+  local vdir="$HOME/dsgb10/service/run"
+  local vlog="$HOME/dsgb10/service/logs/vision.log"
+  mkdir -p "$vdir" "$(dirname "$vlog")"
+  stop_vision_encoder || true
+  log "Starting vision/video side-encoder on 127.0.0.1:${VISION_PORT} (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
+  setsid nohup "$vpy" "$vscript" \
+    --model "$CHECKPOINT_DIR" \
+    --host 127.0.0.1 \
+    --port "$VISION_PORT" \
+    --max-images "$VISION_MAX_IMAGES" \
+    --max-rows "$VISION_MAX_ROWS" \
+    --cache-mb "$VISION_CACHE_MB" \
+    > "$vlog" 2>&1 < /dev/null 9>&- &
+  local vpid=$!
+  echo "$vpid" > "$vdir/vision.pid"
+  local readiness
+  if ! readiness=$("$vpy" "$ENGINE_DIR/tools/vision/probe_ready.py" "$VISION_PORT" 60); then
+    fail E_VISION "Vision encoder failed its readiness probe on 127.0.0.1:${VISION_PORT}."
+  fi
+  kill -0 "$vpid" 2>/dev/null || fail E_VISION "Vision encoder exited during startup."
+  log "Vision/video encoder ready ($readiness, pid $vpid, 127.0.0.1:${VISION_PORT})."
+}
+
+stop_vision_encoder() {
+  local pidf="$HOME/dsgb10/service/run/vision.pid"
+  local pid=""
+  [[ -f "$pidf" ]] && pid=$(cat "$pidf" 2>/dev/null || true)
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    local i
+    for ((i = 0; i < 20; i++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$pidf"
+  # The remote encoder, when VISION_HOST is set (the local one above may remain from before the move).
+  if [[ -n "$VISION_HOST" ]]; then
+    local d="$VISION_REMOTE_DIR"
+    vision_ssh "p=\$(cat '$d/run/vision.pid' 2>/dev/null); if [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null; then
+      kill -TERM \"\$p\"; for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 \"\$p\" 2>/dev/null || break; sleep 0.5; done
+      kill -9 \"\$p\" 2>/dev/null; fi; rm -f '$d/run/vision.pid'" || true
+  fi
+}
+
+check_cluster_preflight() {
+  local r host
+  while read -r r host; do
+    local info
+    info=$(run_on_rank "$r" "$host" '
+      h=$(hostname -s)
+      kho=$(grep -o "kho=off" /proc/cmdline || echo "MISSING")
+      w=$(test -f ~/dsgb10/weights/'"$WEIGHTS_SUBDIR"'/rank'"$r"'.dsw && echo ok || echo MISSING)
+      e1=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram-l1-r'"$r"'of4.bin && echo ok || echo MISSING)
+      e14=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram-l14-r'"$r"'of4.bin && echo ok || echo MISSING)
+      hm=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram_hashmap.bin && echo ok || echo MISSING)
+      printf "%s kho=%s weights=%s engram=%s/%s hashmap=%s\n" "$h" "$kho" "$w" "$e1" "$e14" "$hm"
+    ') || fail E_SSH "Cannot reach rank $r ($host) over passwordless SSH."
+    log "Rank $r ($host): $info"
+    [[ "$info" != *"kho=MISSING"* ]] || fail E_KHO "Rank $r ($host) is missing kho=off in /proc/cmdline."
+    if [[ "$info" == *"MISSING"* ]]; then
+      fail E_WEIGHTS "Rank $r ($host) is missing converted weights or Engram shards ($info). Run ./scripts/prepare-weights.sh first."
+    fi
+  done < <(all_ranks_ssh)
+}
+
+build_service_env() {
+  validate_vision_backend
+  unset DSGB10_VISION_WEIGHTS || true
+  local addrs
+  addrs=$(detect_listen_addrs)
+
+  local margin_gib="${SESSION_MARGIN_GIB:-}"
+  if [[ -z "$margin_gib" ]]; then
+    margin_gib=$([[ "$VISION" == 1 ]] && echo 4 || echo 2)
+  fi
+  local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS --session-margin-gib $margin_gib"
+  eargs+=" --setenv DSGB10_BUDGET=1"
+  if [[ "$OEA" != off && -n "$OEA" ]]; then
+    eargs+=" --setenv DSGB10_OEA=$OEA"
+  else
+    unset DSGB10_OEA || true
+  fi
+  if [[ "$NON_BOS_GUARD" == 1 ]]; then
+    eargs+=" --setenv DSGB10_NON_BOS_GUARD=1"
+  else
+    unset DSGB10_NON_BOS_GUARD || true
+  fi
+  if [[ "$END_EARLY" == 1 ]]; then
+    eargs+=" --setenv DSGB10_END_EARLY=1"
+  else
+    unset DSGB10_END_EARLY || true
+  fi
+  if [[ "$LOW_POWER_WAITS" == 1 ]]; then  # the step wait, the ring proxy and the Engram reader wait in WFET (README: Low-power waits)
+    eargs+=" --setenv DSGB10_CUDA_YIELD=1 --setenv DSGB10_WAIT_YIELD=1 --setenv DSGB10_ENGRAM_YIELD=1"
+    eargs+=" --setenv DSGB10_PROXY_YIELD_US=20 --setenv DSGB10_YIELD_WFE_NS=2000"
+  fi
+  eargs+=" --setenv DSGB10_DRAFT1=5 --setenv DSGB10_WIDE=64 --setenv DSGB10_WIDE_COST=24,2.2,57,1.1"
+  eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"
+  eargs+=" --setenv DSGB10_CF_MLP=$CF_MLP_FILE --setenv DSGB10_CF_ALPHA=1.0"
+  eargs+=" --setenv DSGB10_CERT=1 --setenv DSGB10_CERT_DELTA=8.5"
+  if [[ "$FABRIC_MODE" == switch ]]; then
+    eargs+=" --setenv DSGB10_RING_DIRECT=2 --setenv DSGB10_RING_RSBAL=1"
+  else
+    unset DSGB10_RING_DIRECT DSGB10_RING_RSBAL || true
+  fi
+  eargs+=" --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2"
+  eargs+=" --setenv DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
+  eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down=2560 --prefill-rows 12288 --ring-cap 16777216"
+  eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=4"
+  eargs+=" --setenv DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"
+  eargs+=" --setenv DSGB10_REUSE_EXACT=1 --setenv DSGB10_HEADG=2 --setenv DSGB10_GATE_SEP=1"
+  if [[ "$GSAMPLE" != 0 ]]; then
+    eargs+=" --setenv DSGB10_GSAMPLE=$GSAMPLE --setenv DSGB10_GCOUPLE=$GCOUPLE"
+  fi
+  if [[ "$COPY_DRAFTS" == 1 ]]; then
+    eargs+=" --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_LOG=1 --setenv DSGB10_COPY_ENTER=32"
+    eargs+=" --setenv DSGB10_COPY_SHARED=0 --setenv DSGB10_COPY_ROWS=64"
+    eargs+=" --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_BATCH_EXACT=1"
+    eargs+=" --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1"
+  fi
+  if [[ "$ATTIC" == 0 || "$ATTIC" == off || "$ATTIC" == false ]]; then
+    eargs+=" --setenv SPARK_ATTIC=0"
+  else
+    eargs+=" --setenv SPARK_ATTIC=1 --setenv SPARK_ATTIC_SOCK=$SPARK_ATTIC_SOCK --setenv SPARK_ATTIC_KEY_FILE=$SPARK_ATTIC_KEY_FILE"
+  fi
+  if [[ "$VISION" == 1 ]]; then
+    eargs+=" --setenv DSGB10_VISION_RING=$DSGB10_VISION_RING"
+  fi
+  if native_vision; then
+    if [[ "$DSGB10_VISION_DATA" == 1 ]]; then
+      eargs+=" --setenv DSGB10_VISION_DATA=1 --setenv DSGB10_VISION_SP4=$DSGB10_VISION_SP4 --setenv DSGB10_VISION_OVERLAP=$DSGB10_VISION_OVERLAP"
+    fi
+    eargs+=" --setenv DSGB10_VISION_CACHE_MB=$VISION_CACHE_MB"
+    eargs+=" --setenv DSGB10_VISION_WEIGHTS=$VISION_NATIVE_MANIFEST"
+  fi
+  [[ -z "$ENGINE_EXTRA_ARGS" ]] || eargs+=" $ENGINE_EXTRA_ARGS"
+
+  local fargs="--tokenizer $CHECKPOINT_DIR/tokenizer.json --encoding $ENCODING --model-name $MODEL_NAME"
+  fargs+=" --max-tokens $MAX_TOKENS --table-sessions $TABLE_SESSIONS --table-tokens $TABLE_TOKENS"
+  if [[ "$VISION" == 1 ]]; then
+    if native_vision; then
+      local decoder_python decoder_script="$ENGINE_DIR/tools/vision/video_frames.py"
+      decoder_python=$(detect_vision_python video) || return 1
+      [[ "$decoder_python" =~ ^[a-zA-Z0-9_./+-]+$ && "$decoder_script" =~ ^/[a-zA-Z0-9_./+-]+$ && -r "$decoder_script" ]] ||
+        fail E_VISION "Video decoder paths must be readable paths without spaces."
+      fargs+=" --video-python $decoder_python --video-script $decoder_script --max-images $VISION_MAX_IMAGES"
+    fi
+    fargs+=" --vision-addr $(vision_addr) --max-image-rows $VISION_MAX_ROWS --max-image-rows-in-flight $VISION_MAX_ROWS_IN_FLIGHT"
+  fi
+  [[ "$PREDICTION" != 1 ]] || fargs+=" --prediction"
+  [[ "$THINKING" != 1 ]] || fargs+=" --thinking"
+  [[ -z "$FRONT_EXTRA_ARGS" ]] || fargs+=" $FRONT_EXTRA_ARGS"
+
+  local resolved_fleet
+  resolved_fleet=$(resolve_fleet_file)
+  export FLEET="$resolved_fleet"
+  export DSGB10_ADDR="$addrs"
+  export DSGB10_PORT="$PORT"
+  [[ "$PORT" != 8888 ]] || export DSGB10_PROD=1
+  export DSGB10_KEY_FILE="$API_KEY_FILE"
+  export DSGB10_ENGINE_ARGS="$eargs"
+  export DSGB10_FRONT_ARGS="$fargs"
+
+  # dsfront's memory guard (frontend/src/pressure.rs): on/off and, where set, its thresholds.
+  export DSGB10_MEMORY_GUARD="$MEMORY_GUARD"
+  local gv
+  for gv in WARN_MIB PROTECT_MIB DRAIN_MIB CRITICAL_MIB HYSTERESIS_MIB RECOVER_S; do
+    local cv="MEMORY_GUARD_$gv"
+    if [[ -n "${!cv}" ]]; then
+      [[ "${!cv}" =~ ^[0-9]+$ ]] || fail E_CONFIG "$cv=${!cv} must be a whole number."
+      export "DSGB10_MEMORY_GUARD_$gv=${!cv}"
+    else
+      unset "DSGB10_MEMORY_GUARD_$gv" || true
+    fi
+  done
+}
+
+run_smoke_test() {
+  local host
+  host=$(primary_lan_addr)
+  local base="http://${host}:${PORT}"
+  local auth_args=()
+  if [[ "$API_KEY_FILE" != none ]]; then
+    auth_args=(-H "Authorization: Bearer $(cat "$API_KEY_FILE")")
+  fi
+
+  log "Running smoke test against $base ..."
+  curl -fsS --max-time 10 "$base/health" >/dev/null || fail E_SMOKE "/health failed on $base"
+
+  local models
+  models=$(curl -fsS --max-time 10 "${auth_args[@]}" "$base/v1/models") || fail E_SMOKE "/v1/models failed"
+  [[ "$models" == *"$MODEL_NAME"* ]] || fail E_SMOKE "/v1/models missing $MODEL_NAME: $models"
+
+  local oai
+  oai=$(curl -fsS --max-time 30 "${auth_args[@]}" "$base/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d "{\"model\":\"$MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with one word: pong\"}],\"max_tokens\":16,\"temperature\":0}") \
+    || fail E_SMOKE "OpenAI /v1/chat/completions failed"
+  [[ "${oai,,}" == *"pong"* ]] || fail E_SMOKE "OpenAI reply did not contain 'pong': $oai"
+
+  local ant_auth=()
+  if [[ "$API_KEY_FILE" != none ]]; then
+    ant_auth=(-H "x-api-key: $(cat "$API_KEY_FILE")")
+  fi
+  local ant
+  ant=$(curl -fsS --max-time 30 "${ant_auth[@]}" "$base/v1/messages" \
+    -H "Content-Type: application/json" -H "anthropic-version: 2023-06-01" \
+    -d "{\"model\":\"$MODEL_NAME\",\"max_tokens\":16,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with one word: pong\"}]}") \
+    || fail E_SMOKE "Anthropic /v1/messages failed"
+  [[ "${ant,,}" == *"pong"* ]] || fail E_SMOKE "Anthropic reply did not contain 'pong': $ant"
+
+  local metrics
+  metrics=$(curl -fsS --max-time 10 "$base/metrics") || fail E_SMOKE "/metrics failed"
+  [[ "$metrics" == *"tensorfold:max_context_tokens"* ]] || fail E_SMOKE "/metrics missing expected counters"
+
+  log "Smoke test passed: OpenAI /v1/chat/completions, Anthropic /v1/messages, and /metrics all healthy on $base."
+}
